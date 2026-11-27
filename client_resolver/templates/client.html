@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>DNSSEC UDP 缓存验签端</title>
+  <style>
+    body { margin:0; background:#0b1224; color:#e5edff; font:14px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; }
+    main { max-width:1100px; margin:0 auto; padding:28px; }
+    .card { background:#111c33; border:1px solid #263454; border-radius:14px; padding:18px; margin-bottom:16px; }
+    h1,h2 { margin-top:0; }
+    button { background:#6366f1; color:white; border:1px solid #818cf8; border-radius:9px; padding:9px 13px; margin:4px 6px 4px 0; cursor:pointer; font-weight:700; }
+    button.secondary { background:#203056; border-color:#43527c; }
+    button.warn { background:#92400e; border-color:#f59e0b; }
+    input { background:#0b1428; color:#e5edff; border:1px solid #334165; border-radius:8px; padding:9px; width:110px; }
+    .good { color:#86efac; } .bad { color:#fca5a5; } .wait { color:#fde68a; }
+    .verdict { padding:13px; border-radius:10px; font-weight:800; margin:12px 0; }
+    .verdict.good { background:rgba(34,197,94,.13); border:1px solid #166534; }
+    .verdict.bad { background:rgba(239,68,68,.13); border:1px solid #991b1b; }
+    .verdict.wait { background:rgba(245,158,11,.12); border:1px solid #92400e; }
+    table { border-collapse:collapse; width:100%; } th,td { border-bottom:1px solid #263454; padding:8px; text-align:left; vertical-align:top; }
+    .mono,code { font-family:ui-monospace,Menlo,Consolas,monospace; }
+    .muted { color:#9db0d0; }
+    .cache-hit { color:#7dd3fc; font-weight:800; } .udp { color:#86efac; font-weight:800; }
+  </style>
+</head>
+<body>
+<main>
+  <h1>客户端：UDP 分别缓存 DNSKEY 与 A/RRSIG</h1>
+  <p class="muted">本服务独立持久化缓存。未到演练时钟过期时刻时，对应类别不会重新查询；每次试查都把当前两份（可能来自不同阶段的）缓存组合起来，用固定 KSK 信任锚实际执行 Ed25519 验签。</p>
+
+  <section class="card">
+    <h2>试查 / 选择性刷新</h2>
+    <button onclick="probe({})">普通试查</button>
+    <button class="secondary" onclick="probe({force:'dnskey'})">只强制刷新 DNSKEY</button>
+    <button class="secondary" onclick="probe({force:'a'})">只强制刷新 A/RRSIG</button>
+    <button class="secondary" onclick="probe({force:'both'})">两者强制刷新</button>
+    <button class="warn" onclick="clearCache()">清空本地缓存</button>
+    <span style="margin-left:18px">推进权威演练时钟 <input id="sec" type="number" value="15" min="0"> 秒
+      <button onclick="advance()">推进并试查</button>
+    </span>
+    <div id="verdict"></div>
+    <div id="summary"></div>
+    <div id="checks"></div>
+  </section>
+
+  <section class="card">
+    <h2>持久缓存条目</h2>
+    <div id="cache" class="muted">尚未读取。</div>
+  </section>
+
+  <section class="card">
+    <h2>固定 KSK 信任锚</h2>
+    <pre id="anchor" class="mono muted" style="white-space:pre-wrap"></pre>
+  </section>
+</main>
+<script>
+function esc(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+async function post(url,body){const r=await fetch(url,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify(body||{})});return r.json();}
+async function probe(body){
+  document.getElementById("verdict").innerHTML='<div class="verdict wait">正在经 UDP 查询/验签…</div>';
+  const r=await post("/api/probe",body);
+  render(r); loadCache();
+}
+function render(r){
+  const v=document.getElementById("verdict"), s=document.getElementById("summary"), c=document.getElementById("checks");
+  if(r.error){v.innerHTML=`<div class="verdict bad">${esc(r.error)}</div>`;s.innerHTML="";c.innerHTML="";return;}
+  v.innerHTML=`<div class="verdict ${r.ok?"good":"bad"}">${r.ok?"✓ 当前未过期缓存组合验签通过，且应答在限额内":"✗ 验签/限额失败"}</div>`;
+  s.innerHTML=`<table>
+    <tr><th>权威阶段</th><td>${esc(r.auth_phase)}</td><th>演练时刻</th><td class="mono">${r.drill_now}</td></tr>
+    <tr><th>DNSKEY</th><td><span class="${r.sources.dnskey==='cache'?'cache-hit':'udp'}">${r.sources.dnskey.toUpperCase()}</span>，剩余 ${r.cache.dnskey.remaining}s / TTL ${r.cache.dnskey.ttl}s，${r.wire_sizes.dnskey}B</td>
+        <th>A/RRSIG</th><td><span class="${r.sources.a==='cache'?'cache-hit':'udp'}">${r.sources.a.toUpperCase()}</span>，剩余 ${r.cache.a.remaining}s / TTL ${r.cache.a.ttl}s，${r.wire_sizes.a}B</td></tr>
+    <tr><th>限额</th><td class="${r.size_ok?'good':'bad'}">${r.size_ok?"限额内":"超限"}：cap=${r.udp_cap}B</td><th>A 记录数</th><td>${r.verification.address_count}</td></tr>
+    <tr><th>地址</th><td colspan=3 class="mono">${(r.verification.addresses||[]).join(", ")}</td></tr>
+  </table>`;
+  c.innerHTML=(r.verification.checks||[]).map(x=>`<p class="${x.ok?'good':'bad'}">${x.ok?"✓":"✗"} <b>${esc(x.name)}</b> — ${esc(x.detail)}</p>`).join("");
+}
+async function advance(){
+  const seconds=Number(document.getElementById("sec").value||0);
+  const r=await post("/api/clock/advance",{seconds});
+  if(r.error){document.getElementById("verdict").innerHTML=`<div class="verdict bad">${esc(r.error)}</div>`;return;}
+  render(r.probe); loadCache();
+}
+async function clearCache(){ await post("/api/cache/clear",{}); await probe({}); }
+async function loadCache(){
+  const c=await (await fetch("/api/cache")).json();
+  function one(name,e){ if(!e)return `<tr><th>${name}</th><td class="muted">空</td></tr>`;
+    return `<tr><th>${name}</th><td>fetch=${e.fetched_at}, expire=${e.expires_at}, ttl=${e.ttl}s, size=${e.wire_size}B, q=${esc(e.qname)} ${esc(e.qtype)}</td></tr>`; }
+  document.getElementById("cache").innerHTML=`<table>${one("DNSKEY",c.dnskey)}${one("A/RRSIG",c.a)}</table>`;
+}
+fetch("/api/anchor").then(r=>r.json()).then(a=>{document.getElementById("anchor").textContent=a.dnskey+"\n"+a.ds_sha256;});
+loadCache(); setInterval(loadCache,4000);
+</script>
+</body>
+</html>

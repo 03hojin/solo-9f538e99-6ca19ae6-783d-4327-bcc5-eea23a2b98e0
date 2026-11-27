@@ -1,0 +1,61 @@
+services:
+  auth:
+    build: .
+    image: dnssec-rollover-demo:latest
+    command: ["python", "-u", "-m", "auth_dns.app"]
+    environment:
+      AUTH_HTTP_HOST: "0.0.0.0"
+      AUTH_HTTP_PORT: "8081"
+      DNS_BIND_HOST: "0.0.0.0"
+      DNS_PORT: "5353"
+      AUTH_DATA_DIR: "/data"
+    volumes:
+      - auth-data:/data
+    ports:
+      - "5353:5353/udp"
+      - "8081:8081"
+    restart: unless-stopped
+
+  admin:
+    build: .
+    image: dnssec-rollover-demo:latest
+    command: ["python", "-u", "-m", "admin_web.app"]
+    environment:
+      ADMIN_HOST: "0.0.0.0"
+      ADMIN_PORT: "8080"
+      AUTH_HTTP_URL: "http://auth:8081"
+      CLIENT_HTTP_URL: "http://client:8082"
+      ADMIN_DATA_DIR: "/data"
+    volumes:
+      - admin-data:/data
+    ports:
+      - "8080:8080"
+    depends_on:
+      - auth
+    # Deliberately no restart: the UI's "abort management process" test should
+    # leave it down until `docker compose start admin`.
+    restart: "no"
+
+  client:
+    build: .
+    image: dnssec-rollover-demo:latest
+    command: ["python", "-u", "-m", "client_resolver.app"]
+    environment:
+      CLIENT_HOST: "0.0.0.0"
+      CLIENT_PORT: "8082"
+      AUTH_HTTP_URL: "http://auth:8081"
+      DNS_SERVER: "auth"
+      DNS_PORT: "5353"
+      CLIENT_DATA_DIR: "/data"
+    volumes:
+      - client-data:/data
+    ports:
+      - "8082:8082"
+    depends_on:
+      - auth
+    restart: unless-stopped
+
+volumes:
+  auth-data:
+  admin-data:
+  client-data:

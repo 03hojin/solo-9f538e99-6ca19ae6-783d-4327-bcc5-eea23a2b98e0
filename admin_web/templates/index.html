@@ -1,0 +1,347 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>内网 DNSSEC ZSK 换钥演练台</title>
+  <style>
+    :root {
+      --bg: #0f172a; --panel: #111c33; --panel2: #17233f; --line: #263454;
+      --text: #e5edff; --muted: #9db0d0; --ok: #22c55e; --warn: #f59e0b;
+      --bad: #ef4444; --info: #38bdf8; --accent: #6366f1;
+    }
+    * { box-sizing: border-box; }
+    body { margin:0; font: 14px/1.55 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Microsoft YaHei",sans-serif; background:linear-gradient(180deg,#0b1224,#111827 240px); color:var(--text); }
+    header { padding:22px 28px 14px; border-bottom:1px solid var(--line); }
+    h1 { margin:0 0 6px; font-size:24px; }
+    h2 { margin:0 0 12px; font-size:17px; }
+    main { padding:20px 28px 60px; max-width:1440px; margin:0 auto; }
+    .grid { display:grid; grid-template-columns: repeat(12,1fr); gap:16px; }
+    .card { background:rgba(17,28,51,.94); border:1px solid var(--line); border-radius:14px; padding:16px; box-shadow:0 10px 30px rgba(0,0,0,.18); }
+    .span4 { grid-column: span 4; } .span5 { grid-column: span 5; } .span6 { grid-column: span 6; }
+    .span7 { grid-column: span 7; } .span8 { grid-column: span 8; } .span12 { grid-column: span 12; }
+    label { display:block; color:var(--muted); font-size:12px; margin:8px 0 4px; }
+    input,select { width:100%; padding:9px 10px; border-radius:9px; border:1px solid #334165; background:#0b1428; color:var(--text); }
+    .row { display:grid; grid-template-columns:1fr 1fr; gap:10px; }
+    .row3 { display:grid; grid-template-columns:1fr 1fr 1fr; gap:10px; }
+    button { border:1px solid #43527c; background:#203056; color:var(--text); padding:9px 12px; border-radius:9px; cursor:pointer; font-weight:650; }
+    button:hover { border-color:#7c8cf8; background:#2a3d6d; }
+    button.primary { background:var(--accent); border-color:#818cf8; }
+    button.ok { background:#166534; border-color:#22c55e; }
+    button.warn { background:#92400e; border-color:#f59e0b; }
+    button.danger { background:#991b1b; border-color:#ef4444; }
+    button.ghost { background:transparent; }
+    .actions { display:flex; flex-wrap:wrap; gap:8px; margin-top:12px; }
+    .pill { display:inline-flex; align-items:center; gap:6px; padding:3px 9px; border-radius:999px; font-size:12px; border:1px solid var(--line); background:var(--panel2); }
+    .pill.ok { color:#bbf7d0; border-color:#166534; } .pill.bad { color:#fecaca; border-color:#991b1b; }
+    .pill.warn { color:#fde68a; border-color:#92400e; } .pill.info { color:#bae6fd; border-color:#075985; }
+    .muted { color:var(--muted); } .mono { font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace; }
+    table { width:100%; border-collapse:collapse; overflow:hidden; }
+    th,td { text-align:left; vertical-align:top; padding:9px 8px; border-bottom:1px solid var(--line); font-size:13px; }
+    th { color:#b8c7e6; font-weight:700; background:rgba(255,255,255,.025); }
+    tr:last-child td { border-bottom:0; }
+    .kv { display:grid; grid-template-columns:130px 1fr; gap:5px 10px; }
+    .kv div:nth-child(odd) { color:var(--muted); }
+    .log { max-height:260px; overflow:auto; background:#081126; border:1px solid var(--line); border-radius:10px; padding:10px; font-family:ui-monospace,Menlo,monospace; font-size:12px; }
+    .log .e { margin:0 0 7px; white-space:pre-wrap; }
+    .verdict { padding:12px; border-radius:10px; margin:10px 0; font-weight:750; }
+    .verdict.good { background:rgba(34,197,94,.13); border:1px solid #166534; color:#bbf7d0; }
+    .verdict.bad { background:rgba(239,68,68,.13); border:1px solid #991b1b; color:#fecaca; }
+    .verdict.wait { background:rgba(245,158,11,.12); border:1px solid #92400e; color:#fde68a; }
+    .check-ok { color:var(--ok); } .check-bad { color:var(--bad); }
+    a { color:#7dd3fc; }
+    .small { font-size:12px; }
+    @media (max-width: 1100px) { .span4,.span5,.span6,.span7,.span8 { grid-column:span 12; } }
+  </style>
+</head>
+<body>
+<header>
+  <h1>内网 DNSSEC Ed25519 ZSK 换钥演练台</h1>
+  <div class="muted">样例区 <span class="mono">roll.test.</span> · <span id="a-count">20</span> 条同名 <span class="mono">www.roll.test A</span> · KSK 信任锚固定，仅轮换 ZSK · 管理端 / 权威端 / 缓存验证端相互独立</div>
+  <div class="actions" style="margin-top:10px">
+    <span id="admin-health" class="pill">管理端检查中…</span>
+    <span id="auth-health" class="pill">权威端检查中…</span>
+    <a class="pill info" href="http://localhost:8082/" target="_blank" rel="noreferrer">打开客户端缓存/验签页 :8082</a>
+    <a class="pill" href="http://localhost:8081/state" target="_blank" rel="noreferrer">权威端原始状态 :8081</a>
+  </div>
+</header>
+
+<main class="grid">
+  <section class="card span4">
+    <h2>1. 换钥参数与限额</h2>
+    <div class="row">
+      <div><label>DNSKEY TTL（秒）</label><input id="dnskey_ttl" type="number" min="1" value="30"></div>
+      <div><label>A / RRSIG TTL（秒）</label><input id="a_ttl" type="number" min="1" value="15"></div>
+    </div>
+    <div class="row">
+      <div><label>完整 UDP/DNS 应答上限（字节）</label><input id="udp_cap" type="number" min="64" max="65535" value="512"></div>
+      <div><label>撤旧期限（从开始起秒）</label><input id="retire_seconds" type="number" min="2" value="180"></div>
+    </div>
+    <div class="actions">
+      <button id="btn-check">只校验/预算报文</button>
+      <button id="btn-start" class="primary">校验并开始/重置演练</button>
+    </div>
+    <div id="plan-verdict"></div>
+    <div id="plan-sizes" class="small muted"></div>
+    <p class="small muted">安全节奏：预发布新 ZSK → 等旧 DNSKEY 缓存到期后切换 A/RRSIG → 等含旧 ZSK 签名的 A/RRSIG 缓存到期后删除旧 DNSKEY。边界另加 1 秒余量。</p>
+  </section>
+
+  <section class="card span4">
+    <h2>2. 演练时钟与逐阶段发布</h2>
+    <div class="kv">
+      <div>权威实际阶段</div><div id="phase" class="mono">-</div>
+      <div>权威演练时刻</div><div id="now" class="mono">-</div>
+      <div>撤旧截止时刻</div><div id="deadline" class="mono">-</div>
+      <div>管理端判断</div><div id="action">-</div>
+    </div>
+    <label>推进秒数</label>
+    <input id="advance_seconds" type="number" min="0" value="15">
+    <div class="actions">
+      <button class="primary" data-advance="1">+1s 并对账发布</button>
+      <button data-advance="5">+5s</button>
+      <button data-advance="15">+15s</button>
+      <button id="btn-advance" class="ok">按输入推进并发布</button>
+      <button id="btn-reconcile">立即对账/自动接续</button>
+    </div>
+    <div id="orchestrator-verdict"></div>
+  </section>
+
+  <section class="card span4">
+    <h2>3. 故障与进程中断</h2>
+    <label>指定故障阶段（可留空=下一相关阶段）</label>
+    <select id="fault-phase">
+      <option value="">不指定 / 任意下一阶段</option>
+      <option value="prepublished">prepublished</option>
+      <option value="swapped">swapped</option>
+      <option value="retired">retired</option>
+    </select>
+    <div class="actions">
+      <button class="warn" id="btn-fault-reject">模拟阶段不生效</button>
+      <button class="warn" id="btn-fault-drop">生效后丢回执（一次）</button>
+      <button id="btn-fault-clear">清除故障</button>
+      <button class="danger" id="btn-abort">SIGKILL 中止管理进程</button>
+      <button class="ghost danger" id="btn-reset">重置全部演练</button>
+    </div>
+    <p class="small muted">“不生效”由权威端拒绝且不落盘；“丢回执”时权威端先持久化并记录首次生效时刻，再模拟 HTTP 应答丢失。管理端被 kill 后，权威 UDP/HTTP 与客户端页仍可试查、推进时钟。</p>
+  </section>
+
+  <section class="card span12">
+    <h2>各步发布时间与完整应答大小</h2>
+    <table>
+      <thead><tr><th>阶段</th><th>安全最早时刻</th><th>权威端首次生效时刻</th><th>DNSKEY 应答</th><th>A+RRSIG 应答</th><th>状态/说明</th></tr></thead>
+      <tbody id="steps-body"></tbody>
+    </table>
+  </section>
+
+  <section class="card span7">
+    <h2>客户端 UDP 缓存与真实验签</h2>
+    <div class="actions">
+      <button class="primary" data-probe="">普通试查（未到期只用缓存）</button>
+      <button data-probe="dnskey">强制刷新 DNSKEY</button>
+      <button data-probe="a">强制刷新 A/RRSIG</button>
+      <button data-probe="both">两者都强制刷新</button>
+    </div>
+    <div id="probe-verdict"></div>
+    <div id="probe-summary" class="small"></div>
+    <div id="probe-checks"></div>
+  </section>
+
+  <section class="card span5">
+    <h2>固定 KSK 信任锚</h2>
+    <div id="anchor" class="mono small muted" style="white-space:pre-wrap"></div>
+  </section>
+
+  <section class="card span12">
+    <h2>管理端持久操作账本</h2>
+    <div id="ledger" class="log"></div>
+  </section>
+</main>
+
+<script>
+const PHASE_ORDER = ["original","prepublished","swapped","retired"];
+const PHASE_NAMES = {
+  original: "原始 old-only",
+  prepublished: "预发布双 DNSKEY",
+  swapped: "切换新 ZSK 签名",
+  retired: "删除旧 ZSK"
+};
+let view = null, liveAuth = null, lastEvaluation = null, probe = null;
+
+function $(id){ return document.getElementById(id); }
+function esc(x){ return String(x ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c])); }
+function fmtTime(t){ return t == null ? "—" : `<span class="mono">${t}</span>`; }
+function pill(text, cls=""){ return `<span class="pill ${cls}">${esc(text)}</span>`; }
+async function api(url, body){
+  const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
+  const r = await fetch(url, opt);
+  const text = await r.text();
+  let data; try { data = JSON.parse(text); } catch { data = {ok:r.ok, raw:text}; }
+  if (!r.ok && data && typeof data === "object") data.http_status = r.status;
+  return data;
+}
+function params(){
+  return {
+    dnskey_ttl: Number($("dnskey_ttl").value),
+    a_ttl: Number($("a_ttl").value),
+    udp_cap: Number($("udp_cap").value),
+    retire_seconds: Number($("retire_seconds").value)
+  };
+}
+function verdict(el, ok, goodText, badText){
+  if (ok === true) el.innerHTML = `<div class="verdict good">✓ ${esc(goodText)}</div>`;
+  else if (ok === "wait") el.innerHTML = `<div class="verdict wait">… ${esc(goodText)}</div>`;
+  else if (ok === false) el.innerHTML = `<div class="verdict bad">✗ ${esc(badText || goodText)}</div>`;
+  else el.innerHTML = "";
+}
+function sizeCell(size, cap){
+  if (!size) return "—";
+  const cls = size <= cap ? "check-ok" : "check-bad";
+  return `<span class="mono ${cls}">${size} B</span><div class="small muted">含 8B UDP 头：${size+8}B</div>`;
+}
+function renderSteps(){
+  const plan = liveAuth?.plan || view?.adopted_plan || lastEvaluation;
+  const eff = liveAuth?.first_effective || view?.last_auth?.first_effective || {};
+  const now = Number(liveAuth?.now || view?.last_auth?.now || 0);
+  const cap = Number(plan?.udp_cap || $("udp_cap").value || 512);
+  const dTTL = Number(plan?.dnskey_ttl || $("dnskey_ttl").value);
+  const aTTL = Number(plan?.a_ttl || $("a_ttl").value);
+  const sizes = plan?.sizes || lastEvaluation?.sizes || {};
+  let earliestSwap = eff.prepublished != null ? Number(eff.prepublished) + dTTL + 1 : null;
+  let earliestRetire = eff.swapped != null ? Number(eff.swapped) + aTTL + 1 : null;
+  const earliest = {
+    original: eff.original ?? null,
+    prepublished: plan?.started_at ?? lastEvaluation?.timing?.prepublish_at ?? null,
+    swapped: earliestSwap ?? plan?.schedule_preview?.swap_earliest_at ?? lastEvaluation?.timing?.swap_earliest_at ?? null,
+    retired: earliestRetire ?? plan?.schedule_preview?.retire_earliest_at ?? lastEvaluation?.timing?.retire_earliest_at ?? null
+  };
+  const current = liveAuth?.phase || view?.last_auth?.phase;
+  $("steps-body").innerHTML = PHASE_ORDER.map((p, i) => {
+    const status = p === current ? pill("权威当前阶段","info") :
+      eff[p] != null ? pill("已生效","ok") :
+      (earliest[p] != null && now >= earliest[p]) ? pill("到点/待发布","warn") : pill("等待/未发布","");
+    const note = p === "original" ? "KSK + 旧 ZSK；A 由旧 ZSK 签名" :
+      p === "prepublished" ? "DNSKEY 含 KSK/旧/新；A 仍为旧签名" :
+      p === "swapped" ? "等待 DNSKEY TTL+1，确保旧 DNSKEY 缓存已到期" :
+      "等待 A TTL+1，确保旧 ZSK 的 A/RRSIG 缓存已到期";
+    return `<tr>
+      <td><b>${i}. ${PHASE_NAMES[p]}</b><div class="small muted">${note}</div></td>
+      <td>${fmtTime(earliest[p])}${earliest[p]!=null && now? `<div class="small muted">${earliest[p]-now>0?"还有 "+(earliest[p]-now)+"s":"已到点 "}</div>`:""}</td>
+      <td>${fmtTime(eff[p])}</td>
+      <td>${sizeCell(sizes[p]?.dnskey, cap)}</td>
+      <td>${sizeCell(sizes[p]?.a, cap)}</td>
+      <td>${status}</td>
+    </tr>`;
+  }).join("");
+}
+function renderState(){
+  if (!view && !liveAuth) return;
+  const auth = liveAuth || view?.last_auth;
+  const a = view?.assessment;
+  $("auth-health").className = "pill " + (auth ? "ok" : "bad");
+  $("auth-health").textContent = auth ? `权威端 :8081 · phase=${auth.phase} · drill_now=${auth.now}` : "权威端不可达";
+  if (auth) {
+    $("phase").textContent = auth.phase;
+    $("now").textContent = auth.now;
+    $("deadline").textContent = auth.plan?.deadline_drill ?? "—";
+  }
+  if (a) {
+    $("action").innerHTML = `${esc(a.action)}${a.waiting_reason?`<div class="small muted">${esc(a.waiting_reason)}</div>`:""}${a.hold_reason?`<div class="check-bad small">${esc(a.hold_reason)}</div>`:""}`;
+    const v = $("orchestrator-verdict");
+    if (a.hold_reason) verdict(v,false,a.hold_reason);
+    else if (a.waiting_reason) verdict(v,"wait",a.waiting_reason);
+    else if (a.action === "complete") verdict(v,true,"撤旧完成；固定 KSK + 新 ZSK 路径闭合。");
+    else if (a.may_publish) verdict(v,"wait",`对账时可发布 ${a.publish_phase}`);
+    else v.innerHTML = "";
+  }
+  renderSteps();
+  const ledger = (view?.ledger || []).slice().reverse();
+  $("ledger").innerHTML = ledger.map(e => `<div class="e"><span class="muted">${new Date(e.real_time*1000).toLocaleTimeString()}</span> <b>[${esc(e.kind)}]</b> ${esc(e.message)}${e.target?` target=${esc(e.target)}`:""}</div>`).join("") || '<span class="muted">暂无账本</span>';
+}
+async function refresh(){
+  try {
+    const data = await api("/api/state");
+    view = data.view; liveAuth = data.live_auth?.error ? null : data.live_auth;
+    $("admin-health").className = "pill ok"; $("admin-health").textContent = `管理端 :8080 · pid=${data.view?.started_real ? "alive" : "?"}`;
+    renderState();
+  } catch (e) {
+    $("admin-health").className = "pill bad"; $("admin-health").textContent = "管理端不可达（可能已被 SIGKILL）；可用 docker compose start admin 恢复";
+  }
+}
+function renderProbe(r){
+  const el=$("probe-verdict"), sum=$("probe-summary"), checks=$("probe-checks");
+  if (!r || r.ok === false && r.error) { verdict(el,false,r.error || "试查失败"); sum.innerHTML=""; checks.innerHTML=""; return; }
+  verdict(el, r.ok, "所有未过期 DNSKEY × A/RRSIG 缓存组合均通过固定信任锚验签，且应答字节数 ≤ 上限。", "存在验签或限额失败，见下。");
+  sum.innerHTML = `<table><tbody>
+    <tr><th>演练时刻</th><td class="mono">${r.drill_now}</td><th>权威阶段</th><td>${esc(r.auth_phase)}</td></tr>
+    <tr><th>DNSKEY 来源/剩余</th><td>${pill(r.sources.dnskey, r.sources.dnskey==="cache"?"info":"ok")} ${r.cache.dnskey.remaining}s / TTL ${r.cache.dnskey.ttl}s</td>
+        <th>A 来源/剩余</th><td>${pill(r.sources.a, r.sources.a==="cache"?"info":"ok")} ${r.cache.a.remaining}s / TTL ${r.cache.a.ttl}s</td></tr>
+    <tr><th>报文大小</th><td colspan=3>DNSKEY ${r.wire_sizes.dnskey}B，A ${r.wire_sizes.a}B；限额 ${r.udp_cap}B → ${r.size_ok?pill("限额内","ok"):pill("超限","bad")}</td></tr>
+    <tr><th>A 记录</th><td colspan=3>${r.verification.address_count} 条：${(r.verification.addresses||[]).join(", ")}</td></tr>
+  </tbody></table>`;
+  checks.innerHTML = (r.verification?.checks||[]).map(c =>
+    `<div class="${c.ok?"check-ok":"check-bad"}">${c.ok?"✓":"✗"} <b>${esc(c.name)}</b> — ${esc(c.detail)}</div>`).join("");
+}
+$("btn-check").onclick = async () => {
+  lastEvaluation = await api("/api/plan/check", params());
+  verdict($("plan-verdict"), lastEvaluation.feasible, "参数可行：所有阶段报文均在限额内，撤旧期限满足安全等待。", (lastEvaluation.errors||[]).join("；"));
+  if (lastEvaluation.sizes) {
+    $("plan-sizes").innerHTML = "最大报文 " + lastEvaluation.max_size + "B；" + Object.entries(lastEvaluation.sizes).map(([k,v])=>`${k}: A=${v.a}/KEY=${v.dnskey}`).join("，");
+    renderSteps();
+  }
+};
+$("btn-start").onclick = async () => {
+  const r = await api("/api/rollover/start", params());
+  lastEvaluation = r.evaluation || null;
+  verdict($("plan-verdict"), r.ok, "计划可行，已发布 prepublished。", r.evaluation?.errors?.join("；") || r.error || "开始失败");
+  await refresh();
+};
+document.querySelectorAll("[data-advance]").forEach(b => b.onclick = async () => {
+  const r = await api("/api/clock/advance", {seconds:Number(b.dataset.advance)});
+  if (r.error) alert(r.error);
+  await refresh();
+});
+$("btn-advance").onclick = async () => {
+  const r = await api("/api/clock/advance", {seconds:Number($("advance_seconds").value)});
+  if (r.error) alert(r.error);
+  await refresh();
+};
+$("btn-reconcile").onclick = async () => { await api("/api/reconcile", {}); await refresh(); };
+$("btn-fault-reject").onclick = async () => {
+  await api("/api/fault", {mode:"reject", phase:$("fault-phase").value || null}); await refresh();
+};
+$("btn-fault-drop").onclick = async () => {
+  const r = await api("/api/fault", {mode:"drop_once", phase:$("fault-phase").value || null});
+  if (r.error) alert(r.error);
+  await refresh();
+};
+$("btn-fault-clear").onclick = async () => { await api("/api/fault", {mode:"none", phase:null}); await refresh(); };
+$("btn-abort").onclick = async () => {
+  if (!confirm("确定用 SIGKILL 中止本管理进程？容器默认不会自动重启；可用 docker compose start admin 恢复。")) return;
+  await api("/api/admin/abort", {});
+  setTimeout(refresh, 800);
+};
+$("btn-reset").onclick = async () => {
+  if (!confirm("重置权威阶段、管理账本和客户端缓存？")) return;
+  await api("/api/reset", {}); await refresh();
+};
+document.querySelectorAll("[data-probe]").forEach(b => b.onclick = async () => {
+  $("probe-verdict").innerHTML = '<div class="verdict wait">UDP 试查与 Ed25519 验签中…</div>';
+  const force = b.dataset.probe;
+  const payload = force ? {force} : {};
+  const r = await api("/api/probe", payload);
+  probe = r; renderProbe(r);
+});
+async function loadAnchor(){
+  try {
+    const a = await (await fetch("/api/anchor")).json();
+    $("anchor").textContent = a.dnskey + "\n" + a.ds_sha256;
+  } catch {
+    $("anchor").textContent = "固定 KSK 锚点不可用；请检查管理端日志。";
+  }
+}
+refresh(); loadAnchor(); setInterval(refresh, 3000);
+// Populate measured sizes for the default form values without changing the zone.
+$("btn-check").click();
+</script>
+</body>
+</html>
