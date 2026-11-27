@@ -13,14 +13,18 @@ from shared.config import (
     DEFAULT_DNSKEY_TTL,
     DEFAULT_RETIRE_SECONDS,
     DEFAULT_UDP_CAP,
+    HOST_MAX_INDEX,
+    HOST_MIN_INDEX,
     NEXT_PHASE,
     PHASE_ORIGINAL,
     ZSK_FLAGS,
 )
 from shared.dnssec import ds_sha256_text, generate_key
+from shared.hosts import host_name_text
 from shared.schedule import initial_timing_check
 from shared.zone_builder import all_phase_sizes
 
+from .host_state import HostDiskError, HostState
 from .state import AuthState
 
 
@@ -125,11 +129,18 @@ def _drop_response_like_lost_receipt() -> None:
     raise ConnectionAbortedError("simulated receipt loss after authoritative commit")
 
 
-def create_app(state: AuthState | None = None) -> Flask:
+def create_app(state: AuthState | None = None, host_state: HostState | None = None) -> Flask:
     app = Flask(__name__)
     app.config["JSON_AS_ASCII"] = False
     auth_state = state or AuthState()
+    host_state = host_state or HostState(
+        signer_provider=auth_state.host_signing_key,
+        clock_provider=auth_state.drill_now,
+    )
+    # Make sure the signed view exists before the first UDP query arrives.
+    host_state.ensure_view()
     app.extensions["auth_state"] = auth_state
+    app.extensions["host_state"] = host_state
 
     @app.get("/")
     def index() -> Any:
@@ -146,6 +157,12 @@ def create_app(state: AuthState | None = None) -> Flask:
                 "/publish",
                 "/fault",
                 "/reset",
+                "/hosts/state",
+                "/hosts/publish",
+                "/hosts/bulk",
+                "/hosts/toggle",
+                "/hosts/fault",
+                "/hosts/reset",
             ],
         )
 
@@ -359,9 +376,93 @@ def create_app(state: AuthState | None = None) -> Flask:
             state=auth_state.public_snapshot(),
         )
 
+    def _normalize_indexes(body: dict[str, Any]) -> list[int]:
+        raw = body.get("indexes")
+        if raw is None:
+            # Convenience forms: range start/end or "all".
+            if body.get("all") is True or body.get("mode") == "all":
+                return list(range(HOST_MIN_INDEX, HOST_MAX_INDEX + 1))
+            start = _int_field(body, "start", HOST_MIN_INDEX)
+            end = _int_field(body, "end", HOST_MAX_INDEX)
+            if end < start:
+                raise ValueError("end 不能小于 start")
+            raw = list(range(start, end + 1))
+        if not isinstance(raw, list):
+            raise ValueError("indexes 必须是数组")
+        out = sorted({int(i) for i in raw})
+        for i in out:
+            if not (HOST_MIN_INDEX <= i <= HOST_MAX_INDEX):
+                raise ValueError(f"主机序号 {i} 越界（{HOST_MIN_INDEX:04d}..{HOST_MAX_INDEX:04d}）")
+        return out
+
+    @app.get("/hosts/state")
+    def hosts_state() -> Any:
+        return jsonify(host_state.snapshot())
+
+    @app.post("/hosts/publish")
+    def hosts_publish() -> Any:
+        """Bulk publish: accept enabled indexes, build+sign on a worker thread."""
+        body = request.get_json(silent=True) or {}
+        try:
+            indexes = _normalize_indexes(body)
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        result = host_state.start_bulk_publish(indexes)
+        status = 200 if result.get("ok") else 409
+        return jsonify(result), status
+
+    @app.get("/hosts/bulk")
+    def hosts_bulk() -> Any:
+        return jsonify(host_state.bulk_status())
+
+    @app.post("/hosts/bulk/retry")
+    def hosts_bulk_retry() -> Any:
+        result = host_state.retry_bulk()
+        status = 200 if result.get("ok") else 409
+        return jsonify(result), status
+
+    @app.post("/hosts/toggle")
+    def hosts_toggle() -> Any:
+        body = request.get_json(silent=True) or {}
+        try:
+            index = _int_field(body, "index")
+            enable = bool(body.get("enable", True))
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        try:
+            result = host_state.toggle(index, enable)
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        except HostDiskError as exc:
+            return jsonify(ok=False, error=str(exc), disk_failed=True), 500
+        status = 200 if result.get("ok") else (500 if result.get("disk_failed") else 409)
+        # Annotate the human-friendly name for the UI.
+        if result.get("ok"):
+            result["name"] = host_name_text(index)
+        return jsonify(result), status
+
+    @app.post("/hosts/fault")
+    def hosts_fault() -> Any:
+        body = request.get_json(silent=True) or {}
+        mode = body.get("mode", "none")
+        try:
+            host_state.set_fault(mode)
+        except ValueError as exc:
+            return jsonify(ok=False, error=str(exc)), 400
+        return jsonify(ok=True, fault=mode)
+
+    @app.post("/hosts/reset")
+    def hosts_reset() -> Any:
+        host_state.reset()
+        host_state.ensure_view()
+        return jsonify(ok=True, state=host_state.snapshot())
+
     @app.post("/reset")
     def reset() -> Any:
         auth_state.reset()
+        # A full demo reset clears the host plane too, then re-keys the view.
+        host_state.reset()
+        host_state.ensure_view()
         return jsonify(ok=True, state=auth_state.public_snapshot())
 
     return app

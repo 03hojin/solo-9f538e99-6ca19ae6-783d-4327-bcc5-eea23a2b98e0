@@ -93,6 +93,77 @@ def create_app(orchestrator: Orchestrator | None = None) -> Flask:
         body = request.get_json(silent=True) or {}
         return jsonify(orch.probe_client(body))
 
+    # --- pc#### host-plane management ------------------------------------
+
+    @app.get("/api/hosts/state")
+    def hosts_state() -> Any:
+        try:
+            return jsonify(orch.host_state())
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+    @app.get("/api/hosts/bulk")
+    def hosts_bulk() -> Any:
+        try:
+            return jsonify(orch.host_bulk_status())
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+    @app.post("/api/hosts/publish")
+    def hosts_publish() -> Any:
+        body = request.get_json(silent=True) or {}
+        try:
+            data = orch.host_publish(body)
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+        return jsonify(data), data.get("_status", 200)
+
+    @app.post("/api/hosts/toggle")
+    def hosts_toggle() -> Any:
+        body = request.get_json(silent=True) or {}
+        try:
+            index = int(body.get("index"))
+            enable = bool(body.get("enable", True))
+        except (TypeError, ValueError):
+            return jsonify(ok=False, error="index 必须是整数"), 400
+        try:
+            data = orch.host_toggle(index, enable)
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+        return jsonify(data), data.get("_status", 200)
+
+    @app.post("/api/hosts/bulk/retry")
+    def hosts_bulk_retry() -> Any:
+        try:
+            data = orch.host_retry_bulk()
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+        return jsonify(data), data.get("_status", 200)
+
+    @app.post("/api/hosts/fault")
+    def hosts_fault() -> Any:
+        body = request.get_json(silent=True) or {}
+        mode = body.get("mode", "none")
+        try:
+            return jsonify(orch.host_set_fault(mode))
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+    @app.post("/api/hosts/reset")
+    def hosts_reset() -> Any:
+        try:
+            return jsonify(orch.host_reset())
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
+    @app.post("/api/hosts/probe")
+    def hosts_probe() -> Any:
+        body = request.get_json(silent=True) or {}
+        try:
+            return jsonify(orch.host_probe(body))
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+
     @app.post("/api/admin/abort")
     def abort_admin() -> Any:
         def kill_soon() -> None:

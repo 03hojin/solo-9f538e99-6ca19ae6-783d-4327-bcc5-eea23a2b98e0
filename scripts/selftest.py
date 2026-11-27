@@ -139,6 +139,116 @@ def post_json(url: str, payload: dict[str, Any] | None = None, timeout: float = 
     return data
 
 
+def host_unit_tests() -> None:
+    section("UNIT: pc#### host plane — NSEC math, signing, toggle budget")
+    import dns.dnssec
+    import dns.name
+    import dns.rdata
+    import dns.rrset
+
+    from shared.config import SINGLE_TOGGLE_BUDGET, ZONE
+    from shared.dnssec import generate_key
+    from shared.host_zone import build_host_view, toggle_host_view
+    from shared.hosts import (
+        WILDCARD_NAME,
+        find_nsec_covering,
+        host_name,
+        parse_host_name,
+        proof_records_for_qname,
+    )
+
+    key = generate_key(ZSK_FLAGS)
+    kd = dns.rdata.from_text(
+        1, 48,
+        f"256 3 15 {base64.b64encode(bytes.fromhex(key['public_hex'])).decode()}",
+    )
+    key_rrset = dns.rrset.from_rdata_list(ZONE, 30, [kd])
+
+    # Name parsing boundaries.
+    check("pc name parsing boundaries",
+          parse_host_name("pc0000.roll.test.") == 0
+          and parse_host_name("pc4095.roll.test.") == 4095
+          and parse_host_name("pc4096.roll.test.") is None
+          and parse_host_name("www.roll.test.") is None)
+
+    # NSEC coverage brute-force cross check on canonical wire ordering.
+    import random
+    random.seed(23)
+
+    def wire(n):
+        return n.canonicalize().to_wire()
+
+    def ground_truth(chain, q):
+        qw = wire(q)
+        for j in range(len(chain)):
+            o, n = chain[j], chain[(j + 1) % len(chain)]
+            wo, wn = wire(o), wire(n)
+            if wo == wn:
+                return (o, n)
+            if wo < qw < wn:
+                return (o, n)
+        return (chain[-1], chain[0])
+
+    math_ok = True
+    for _ in range(300):
+        en = sorted(random.sample(range(4096), random.randint(0, 80)))
+        chain = [ZONE] + [host_name(i) for i in en]
+        for _ in range(20):
+            q = host_name(random.randint(0, 4095))
+            got = find_nsec_covering(en, q)
+            idx = parse_host_name(q)
+            if idx in en:
+                if got is not None:
+                    math_ok = False
+            elif got != ground_truth(chain, q):
+                math_ok = False
+    check("NSEC coverage matches wire-order brute force (no zone scan)", math_ok)
+
+    # Proof always has the apex NSEC and at most two records for a missing name.
+    proof_ok = all(
+        len(proof_records_for_qname([4, 100], host_name(i))) in (1, 2)
+        and ZONE in [o for o, _ in proof_records_for_qname([4, 100], host_name(i))]
+        for i in range(0, 4096, 777)
+    )
+    check("missing-name proof has <=2 NSECs incl apex wildcard proof", proof_ok)
+    check("wildcard name resolves to apex encloser proof",
+          find_nsec_covering([4, 100], WILDCARD_NAME)[0] == ZONE)
+
+    # Signing: every A and NSEC in a built view validates with the ZSK.
+    view = build_host_view([0, 10, 20], key, version=1, sign_time=1_000_000)
+    sign_ok = True
+    for i in view.enabled:
+        dns.dnssec.validate(view.a_rrset(host_name(i)), view.a_rrsig(host_name(i)),
+                            {ZONE: key_rrset}, now=1_000_000.0)
+    for owner in [ZONE] + [host_name(i) for i in view.enabled]:
+        dns.dnssec.validate(view.nsec_rrset(owner), view.nsec_rrsig(owner),
+                            {ZONE: key_rrset}, now=1_000_000.0)
+    check("all host A and NSEC RRSIGs validate (native + fixed anchor path)", sign_ok)
+
+    # Toggle budget and unrelated-record reference sharing.
+    v2, stats = toggle_host_view(view, 15, True, key, sign_time=1_000_010)
+    budget_ok = stats.total <= SINGLE_TOGGLE_BUDGET
+    shared_ok = v2.nsec_rrsig(host_name(20)) is view.nsec_rrsig(host_name(20))
+    changed_ok = v2.nsec_rrsig(host_name(10)) is not view.nsec_rrsig(host_name(10))
+    check("single toggle within 64-touch budget", budget_ok, stats.as_dict())
+    check("toggle re-signs only neighbourhood; unrelated RRsets shared",
+          shared_ok and changed_ok and v2.enabled == [0, 10, 15, 20])
+    v3, stats3 = toggle_host_view(v2, 10, False, key, sign_time=1_000_020)
+    check("disable within budget and removes the host",
+          stats3.total <= SINGLE_TOGGLE_BUDGET and v3.a_rrset(host_name(10)) is None
+          and v3.enabled == [0, 15, 20], stats3.as_dict())
+
+    # Near-full list: build time and a toggle stay bounded.
+    import time
+    t0 = time.time()
+    full = build_host_view(list(range(4096)), key, version=9, sign_time=1_000_000)
+    build_ms = (time.time() - t0) * 1000
+    fv, fstats = toggle_host_view(full, 4095, False, key, sign_time=1_000_010)
+    check("near-full (4096) build + toggle stay bounded",
+          fstats.total <= SINGLE_TOGGLE_BUDGET and fv.nsec_rrsig(host_name(0)) is full.nsec_rrsig(host_name(0)),
+          {"build_ms": round(build_ms, 1), "toggle_touches": fstats.total})
+
+
 def unit_tests() -> None:
     section("UNIT: DNSSEC wire sizes, signatures, schedule")
     keys = {
@@ -469,6 +579,11 @@ def e2e_tests() -> None:
               auth_held["phase"] == "prepublished" and held["assessment"]["action"] == "hold_deadline",
               held.get("assessment", {}).get("hold_reason"))
 
+        # Reset rollover state before exercising the independent host plane,
+        # then run the publish/NSEC/cache/fault end-to-end scenario.
+        post_json(f"{admin_url}/api/reset", {})
+        host_e2e_tests(auth_url, admin_url, client_url)
+
         print(f"\nLogs and persistent volumes retained at: {tmp}")
         print("Files:", "\n  ".join(str(p) for p in tmp.iterdir()))
         return tmp
@@ -480,10 +595,91 @@ def e2e_tests() -> None:
         stop_process(auth_proc)
 
 
+def host_e2e_tests(auth_url: str, admin_url: str, client_url: str) -> None:
+    section("E2E: pc#### publish, NSEC proofs, cross-name cache, disk retry")
+    # Bulk publish a small set first so proofs are easy to reason about.
+    pub = post_json(f"{admin_url}/api/hosts/publish", {"indexes": [0, 100, 200, 4095]})
+    check("bulk publish accepted", pub.get("ok") is True, pub.get("bulk", {}).get("requested_count"))
+    deadline = time.time() + 20
+    bulk = {}
+    while time.time() < deadline:
+        bulk = get_json(f"{auth_url}/hosts/bulk")
+        if not bulk["running"]:
+            break
+        time.sleep(0.1)
+    check("bulk publish commits while serving", bulk["bulk"]["status"] == "committed", bulk["bulk"]["status"])
+
+    # Positive answer + cache.
+    p = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0100.roll.test."})
+    check("enabled name returns signed sample A", p.get("ok") and p["rcode"] == "NOERROR"
+          and p["addresses"] == ["10.30.0.10"], p.get("source"))
+    p2 = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0100.roll.test."})
+    check("second probe served from positive cache", p2.get("source") == "cache-positive", p2.get("source"))
+
+    # NXDOMAIN with at most two NSECs and wildcard proof.
+    n = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0150.roll.test."})
+    check("missing name NXDOMAIN validated with <=2 NSEC",
+          n.get("ok") and n["rcode"] == "NXDOMAIN" and n["nsec_count"] <= 2, n.get("coverage_detail"))
+    n_cross = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0160.roll.test."})
+    check("another name in the same NSEC gap uses cached proof",
+          n_cross.get("source") == "cache-negative" and n_cross.get("ok"), n_cross.get("cached_for"))
+    n_other = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0050.roll.test."})
+    check("a different gap goes back to UDP", n_other.get("source") == "udp" and n_other.get("ok"))
+    # Non-pc and short-label names (wrap gap) also validate.
+    for nm in ("zzzz.roll.test.", "i.roll.test."):
+        w = post_json(f"{admin_url}/api/hosts/probe", {"qname": nm})
+        check(f"non-pc name {nm} NXDOMAIN proof validates", w.get("ok") and w["rcode"] == "NXDOMAIN",
+              w.get("coverage_detail"))
+
+    # Single toggle: immediate effect, real touch count within 64.
+    t = post_json(f"{admin_url}/api/hosts/toggle", {"index": 777, "enable": True})
+    check("single enable commits within budget",
+          t.get("ok") and t["stats"]["total"] <= 64 and t["within_budget"], t.get("stats"))
+    imm = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0777.roll.test.", "force": True})
+    check("newly enabled name is answered immediately by the authority",
+          imm.get("ok") and imm["rcode"] == "NOERROR", imm.get("source"))
+
+    # Disk failure: no durable swap, old version keeps answering, retry works.
+    post_json(f"{auth_url}/hosts/fault", {"mode": "disk_fail"})
+    fail = post_json(f"{admin_url}/api/hosts/toggle", {"index": 777, "enable": False})
+    check("injected disk failure blocks the toggle and reports it",
+          fail.get("ok") is False and fail.get("disk_failed") is True, fail.get("error"))
+    old_answer = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0777.roll.test.", "force": True})
+    check("after failed write the authority still answers the old (enabled) version",
+          old_answer.get("ok") and old_answer["rcode"] == "NOERROR")
+    # A failed bulk publish must also leave the durable and in-memory list intact.
+    bulk_fail = post_json(f"{admin_url}/api/hosts/publish", {"indexes": [1, 2, 3]})
+    deadline = time.time() + 15
+    while time.time() < deadline and get_json(f"{auth_url}/hosts/bulk")["running"]:
+        time.sleep(0.1)
+    failed_bulk = get_json(f"{auth_url}/hosts/bulk")
+    host_snap = get_json(f"{auth_url}/hosts/state")
+    check("failed bulk publish keeps the previous durable/in-memory list",
+          failed_bulk["bulk"]["status"] == "failed"
+          and host_snap["view"]["enabled_count"] == len(host_snap["enabled"])
+          and set(host_snap["enabled"]) != {1, 2, 3},
+          failed_bulk["bulk"].get("error"))
+    post_json(f"{auth_url}/hosts/fault", {"mode": "none"})
+    retry = post_json(f"{admin_url}/api/hosts/toggle", {"index": 777, "enable": False})
+    check("retry after clearing fault succeeds within budget",
+          retry.get("ok") and retry["stats"]["total"] <= 64, retry.get("stats"))
+    gone = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc0777.roll.test.", "force": True})
+    check("retried disable now yields validated NXDOMAIN", gone.get("ok") and gone["rcode"] == "NXDOMAIN")
+
+    # Negative TTL expiry forces a re-query.
+    neg = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc3001.roll.test."})
+    check("prime negative proof", neg.get("ok"))
+    post_json(f"{auth_url}/clock/advance", {"seconds": 10})  # negative TTL = 10
+    expired = post_json(f"{admin_url}/api/hosts/probe", {"qname": "pc3001.roll.test."})
+    check("negative TTL expiry sends the client back to UDP",
+          expired.get("source") == "udp" and expired.get("ok"), expired.get("source"))
+
+
 def main() -> int:
     mode = sys.argv[1] if len(sys.argv) > 1 else "all"
     if mode in ("unit", "all"):
         unit_tests()
+        host_unit_tests()
     if mode in ("e2e", "all"):
         e2e_tests()
     failed = [r for r in results if r[0] == FAIL]

@@ -8,6 +8,7 @@ from flask import Flask, jsonify, render_template, request
 from shared.dnssec import trust_anchor_info
 
 from .cache import ClientCache
+from .host_probe import HostProbeService
 from .resolver import ProbeService
 
 
@@ -15,7 +16,9 @@ def create_app(service: ProbeService | None = None) -> Flask:
     app = Flask(__name__)
     cache = ClientCache()
     probes = service or ProbeService(cache=cache)
+    host_probes = HostProbeService(cache=cache)
     app.extensions["probe_service"] = probes
+    app.extensions["host_probe_service"] = host_probes
 
     @app.get("/")
     def index() -> str:
@@ -76,7 +79,46 @@ def create_app(service: ProbeService | None = None) -> Flask:
         except Exception as exc:
             return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
 
+    # --- pc#### host-plane probes ----------------------------------------
+
+    @app.post("/api/host/probe")
+    def host_probe() -> Any:
+        body = request.get_json(silent=True) or {}
+        qname = body.get("qname")
+        if not qname:
+            return jsonify(ok=False, error="qname 必填，例如 pc0100.roll.test."), 400
+        force = bool(body.get("force"))
+        try:
+            result = host_probes.probe(qname, force=force)
+        except Exception as exc:
+            return jsonify(ok=False, error=f"{type(exc).__name__}: {exc}"), 502
+        result.setdefault("qname", qname)
+        return jsonify(result)
+
+    @app.get("/api/host/cache")
+    def host_cache() -> Any:
+        snap = cache.snapshot()
+        return jsonify(
+            hosts={k: _without_wire(v) for k, v in (snap.get("hosts") or {}).items()},
+            negatives={k: _without_wire(v) for k, v in (snap.get("negatives") or {}).items()},
+        )
+
+    @app.post("/api/host/cache/clear")
+    def host_cache_clear() -> Any:
+        body = request.get_json(silent=True) or {}
+        kind = body.get("kind")
+        if kind not in (None, "hosts", "negatives"):
+            return jsonify(ok=False, error="kind 必须是 hosts/negatives/空"), 400
+        cache.clear(kind)
+        return jsonify(ok=True)
+
     return app
+
+
+def _without_wire(entry: dict[str, Any]) -> dict[str, Any]:
+    out = dict(entry)
+    out.pop("wire_b64", None)
+    return out
 
 
 def main() -> None:

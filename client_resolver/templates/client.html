@@ -45,8 +45,22 @@
   </section>
 
   <section class="card">
+    <h2>pc#### 主机名试查（A / NSEC 否定证明）</h2>
+    <div style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+      <input id="hq" value="pc0100.roll.test." style="flex:1;min-width:220px">
+      <button onclick="hprobe(false)">试查（可用缓存证明）</button>
+      <button class="secondary" onclick="hprobe(true)">强制回源</button>
+      <button class="warn" onclick="hclear()">清空主机缓存</button>
+    </div>
+    <div id="hverdict"></div>
+    <div id="hsummary"></div>
+    <div id="hchecks"></div>
+  </section>
+
+  <section class="card">
     <h2>持久缓存条目</h2>
     <div id="cache" class="muted">尚未读取。</div>
+    <div id="hcache" class="muted" style="margin-top:10px"></div>
   </section>
 
   <section class="card">
@@ -90,6 +104,36 @@ async function loadCache(){
 }
 fetch("/api/anchor").then(r=>r.json()).then(a=>{document.getElementById("anchor").textContent=a.dnskey+"\n"+a.ds_sha256;});
 loadCache(); setInterval(loadCache,4000);
+
+async function hprobe(force){
+  document.getElementById("hverdict").innerHTML='<div class="verdict wait">真实 UDP 试查、信任锚验签与 NSEC 覆盖核对中…</div>';
+  const r=await post("/api/host/probe",{qname:document.getElementById("hq").value.trim(),force});
+  renderH(r); loadHCache();
+}
+async function hclear(){ await post("/api/host/cache/clear",{}); document.getElementById("hcache").textContent="主机缓存已清空。"; }
+function esc2(x){return String(x??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));}
+function renderH(r){
+  const v=document.getElementById("hverdict"),s=document.getElementById("hsummary"),c=document.getElementById("hchecks");
+  if(r.error){v.innerHTML=`<div class="verdict bad">${esc2(r.error)}</div>`;s.innerHTML="";c.innerHTML="";return;}
+  const srcCls=r.source&&r.source.startsWith("cache")?"cache-hit":"udp";
+  v.innerHTML=`<div class="verdict ${r.ok?"good":"bad"}">${r.ok?"✓":"✗"} ${esc2(r.qname)} · ${esc2(r.rcode)} · 来源 <span class="${srcCls}">${esc2(r.source)}</span> · 验签${r.ok?"通过":"失败"}</div>`;
+  const cov=r.coverage_detail?`${r.coverage_detail.covering||""} → ${r.coverage_detail.next||""}`:"—";
+  s.innerHTML=`<table>
+    <tr><th>演练时刻</th><td class="mono">${r.drill_now}</td><th>剩余(s)</th><td class="mono">${r.remaining??"—"}</td></tr>
+    <tr><th>地址</th><td class="mono">${(r.addresses||[]).join(", ")||"—"}</td><th>NSEC 条数</th><td>${r.nsec_count??"—"}</td></tr>
+    <tr><th>NSEC 覆盖</th><td class="mono" colspan=3>${esc2(cov)}</td></tr>
+    <tr><th>跨名缓存自</th><td class="mono">${esc2(r.cached_for||"—")}</td><th>报文字节</th><td>${r.wire_size??"—"}</td></tr>
+  </table>`;
+  c.innerHTML=(r.checks||[]).map(x=>`<p class="${x.ok?'good':'bad'}">${x.ok?"✓":"✗"} <b>${esc2(x.name)}</b> — ${esc2(x.detail)}</p>`).join("");
+}
+async function loadHCache(){
+  const d=await (await fetch("/api/host/cache")).json();
+  const h=Object.entries(d.hosts||{}), n=Object.entries(d.negatives||{});
+  document.getElementById("hcache").innerHTML=
+    `<b>主机正缓存 ${h.length} 条</b><table>${h.map(([k,e])=>`<tr><th>${esc2(k)}</th><td>expire=${e.expires_at}, ttl=${e.ttl}s, sig_exp=${e.sig_expires_at}</td></tr>`).join("")}</table>`+
+    `<b style="display:margin-top:8px">否定证明缓存 ${n.length} 条（按 NSEC 空档，可跨名复用）</b><table>${n.map(([k,e])=>`<tr><th class="mono">${esc2(k.slice(0,28))}…</th><td>for=${esc2(e.qname)}, neg_ttl=${e.negative_ttl}, nsec_ttl=${e.nsec_ttl}, expire=${e.expires_at}, sig_exp=${e.sig_expires_at}</td></tr>`).join("")}</table>`;
+}
+loadHCache(); setInterval(loadHCache,4000);
 </script>
 </body>
 </html>

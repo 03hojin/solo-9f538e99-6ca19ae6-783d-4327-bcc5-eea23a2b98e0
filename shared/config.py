@@ -10,6 +10,27 @@ OWNER_TEXT = os.environ.get("DEMO_OWNER", f"www.{ZONE_TEXT}")
 ZONE = dns.name.from_text(ZONE_TEXT)
 OWNER = dns.name.from_text(OWNER_TEXT)
 
+# pc0000 .. pc4095 host-name management plane. Every enabled name shares one
+# sample A address; the authoritative NSEC chain is built only over enabled
+# names plus the zone apex (and the wildcard owner name for the apex NSEC).
+HOST_PREFIX = os.environ.get("DEMO_HOST_PREFIX", "pc")
+HOST_MIN_INDEX = int(os.environ.get("DEMO_HOST_MIN", "0"))
+HOST_MAX_INDEX = int(os.environ.get("DEMO_HOST_MAX", "4095"))
+HOST_SAMPLE_A = os.environ.get("DEMO_HOST_A", "10.30.0.10")
+
+# Cap for a single enable/disable: at most this many host entries / RRsets may
+# be read-copied-parsed-written cumulatively from acceptance to durable commit.
+SINGLE_TOGGLE_BUDGET = int(os.environ.get("SINGLE_TOGGLE_BUDGET", "64"))
+
+# Host-record TTLs and signature validity (drill-clock seconds). These are
+# deliberately separate from the rollover-demo DNSKEY/A TTLs so that negative
+# caching and proof expiry can be exercised independently.
+HOST_A_TTL = int(os.environ.get("HOST_A_TTL", "30"))
+HOST_NEG_TTL = int(os.environ.get("HOST_NEG_TTL", "10"))
+HOST_NSEC_TTL = int(os.environ.get("HOST_NSEC_TTL", "20"))
+HOST_RRSIG_LIFETIME = int(os.environ.get("HOST_RRSIG_LIFETIME", "120"))
+HOST_RRSIG_INCEPTION_SKEW = int(os.environ.get("HOST_RRSIG_SKEW", "1"))
+
 # Twenty same-name A records.
 A_ADDRESSES = [f"10.20.{i // 256}.{i % 256 or 256}" for i in range(1, 21)]
 

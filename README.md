@@ -147,6 +147,36 @@ docker compose start admin
 
 `docker compose down` 保留命名卷；`docker compose down -v` 会删除它们并重新生成非固定 ZSK（固定 KSK 不变）。
 
+## pc0000–pc4095 主机名增量发布与 NSEC 否定应答
+
+除换钥演练外，系统还提供一条独立的 **4096 主机名发布平面**（持久文件 `host-state.json`，与换钥状态分离）：
+
+- 管理页可把 `pc0000`–`pc4095` 中任意区间/集合发布为“已启用”，所有启用名共用同一条样例 A（默认 `10.30.0.10`）。
+- 全量发布在权威端**后台线程**构建并 Ed25519 签名；提交前 UDP 始终按上一版应答，无需等待发布完成。
+- 之后可对单个名字单独启用/停用。单次启停只重建该名字的 A 与相邻 NSEC 链节，**未改记录不重签**；从受理到落盘，实际“读取/复制/解析/写入”的主机条目与 RRset 累计计数显示在页面上，硬上限 **64 份**（实测启用 16、停用 14）。
+- 可注入“模拟落盘失败”：写盘在切换内存视图前抛错，权威端继续按旧版应答；清除故障后可原样重试。
+- 权威进程重启后从持久卷恢复最后一次成功发布的名单并重建签名视图。
+
+### 真实 UDP 应答与 NSEC 证明
+
+权威端对区内单标签名按 NSEC 链应答（链为 `apex -> 启用名… -> apex`，查找用有序序号的二分，**不扫全区**，实测随机查询亚毫秒）：
+
+- 查启用名的 A：返回带 ZSK RRSIG 的样例 A；
+- 查缺名：返回 `NXDOMAIN`，权威区带 **签名 SOA** 和**最多两条签名 NSEC**——一条证明查询名所在空档，另一条是 apex NSEC，证明查询名与通配名 `*.roll.test.` 都不存在；
+- 非 `pc` 标签、比 apex 更短的标签等环形 wrap 空档也按 RFC 4034 规范 wire 序正确证明。
+
+### 客户端试查、验签与证明缓存
+
+试查页（`:8082` 与管理页内嵌面板）：
+
+- 用现有固定 KSK 信任锚做真实 Ed25519 验签，并调用 dnspython 原生 `dns.dnssec.validate` 交叉验证；同时核对 NSEC 区间确实覆盖查询名、apex NSEC 证明通配名不存在；
+- 否定证明按“覆盖 NSEC 的 owner”入缓存，**同一空档里的其他名字可直接复用缓存证明**回答（跨名缓存），页面显示应答来源（UDP / 正缓存 / 跨名否定缓存）与逐项验签结果；
+- 三个到期计时任一到期即回源：否定（SOA）TTL、NSEC 证明记录 TTL、RRSIG 签名期限；
+- 启用新名字后权威端立即按新名单应答；客户端已缓存的证明在其原期限内继续使用；
+- 权威端在签名临近到期时后台滚动重签，演练时钟跳过签名寿命时下次访问同步重建，期间不发送过期 RRSIG。
+
+相关配置（均可用环境变量覆盖）：`HOST_A_TTL=30`、`HOST_NEG_TTL=10`、`HOST_NSEC_TTL=20`、`HOST_RRSIG_LIFETIME=120`、`SINGLE_TOGGLE_BUDGET=64`。
+
 ## 自测
 
 脚本：`scripts/selftest.py`。
@@ -175,7 +205,7 @@ docker compose exec admin python scripts/selftest.py all
 本次实现后的实测结果：
 
 ```text
-SELFTEST SUMMARY: 55 passed, 0 failed
+SELFTEST SUMMARY: 82 passed, 0 failed
 ```
 
 覆盖：
@@ -192,7 +222,13 @@ SELFTEST SUMMARY: 55 passed, 0 failed
 - 重启管理端后按权威端实际阶段和首次生效时刻接续；
 - 重启权威进程后从持久卷恢复阶段和首次生效时刻；
 - 已生效阶段不重复计数；
-- 延迟导致无法安全撤旧时保持当前阶段并报告原因。
+- 延迟导致无法安全撤旧时保持当前阶段并报告原因；
+- NSEC 覆盖数学与规范 wire 序暴力交叉校验（含非 pc/短标签 wrap 空档、通配名）；
+- 主机 A/NSEC 全量签名真实验签、单次启停 64 触碰预算与无关记录引用共享；
+- 近满名单（4096）全量构建与有界单名启停；
+- 缺名 NXDOMAIN 的 ≤2 条签名 NSEC、跨名证明缓存、非 pc 名证明；
+- 单名启用立即生效、模拟落盘失败保旧版与清除故障后重试；
+- 否定 TTL 到期回源、签名寿命到期权威端自动重签。
 
 ## 主要 HTTP API
 
@@ -220,6 +256,13 @@ SELFTEST SUMMARY: 55 passed, 0 failed
 - `POST /clock/advance`
 - `POST /fault`
 - `POST /reset`
+- `GET /hosts/state`
+- `POST /hosts/publish`（body：`indexes` 数组，或 `start`/`end`，或 `{"all":true}`）
+- `GET /hosts/bulk`
+- `POST /hosts/bulk/retry`
+- `POST /hosts/toggle`（`{"index":100,"enable":true}`）
+- `POST /hosts/fault`（`none` / `disk_fail` / `disk_fail_once`）
+- `POST /hosts/reset`
 
 客户端 `:8082`：
 
@@ -228,6 +271,11 @@ SELFTEST SUMMARY: 55 passed, 0 failed
 - `GET /api/cache`
 - `POST /api/cache/clear`
 - `GET /api/anchor`
+- `POST /api/host/probe`（`{"qname":"pc0100.roll.test.","force":false}`）
+- `GET /api/host/cache`
+- `POST /api/host/cache/clear`（`kind` 为 `hosts`/`negatives`/空）
+
+管理端另有 `GET/POST /api/hosts/state|publish|bulk|toggle|fault|reset|probe` 一组代理端点，供管理网页调用。
 
 ## 已核对的改动
 
@@ -244,3 +292,5 @@ SELFTEST SUMMARY: 55 passed, 0 failed
 - RRSIG 有效期设置为约 10 年，以避免演练时钟大幅推进时被 RRSIG 自身过期干扰；本演练的时间约束聚焦 TTL 缓存和撤旧期限。
 - 固定 KSK 种子和卷内 ZSK 私钥仅用于演示；生产应使用 HSM/KMS、密钥分片、审计和加密备份。
 - “丢回执”是在权威端提交并持久化后通过本机 socket RST 模拟，不是真实物理网络丢包。
+- 主机面 NSEC 为固定 `pcNNNN` 单标签名设计的有序链；非 pc 名字按规范 wire 序落入相应空档证明，但不为这些名字维护正答数据。
+- 主机面试查客户端对否定缓存的空档匹配会遍历有界的本地缓存条目（上限 2048 条），权威端本身的应答路径始终是二分查找、不扫全区。

@@ -82,6 +82,25 @@ class AuthState:
             self.state = self._default()
             self.save()
 
+    def drill_now(self) -> int:
+        with self.lock:
+            return int(self.state["now"])
+
+    def host_signing_key(self) -> dict:
+        """ZSK used to sign the pc#### host plane.
+
+        Host publishing is exercised in the original rollover phase, where
+        zsk_old is the stable ZSK. It is generated on demand for freshly
+        reset state so the host plane always has a signer.
+        """
+        with self.lock:
+            key = self.state["keys"].get("zsk_old")
+            if not key:
+                key = generate_key(ZSK_FLAGS)
+                self.state["keys"]["zsk_old"] = key
+                self.save()
+            return dict(key)
+
 
 def _public_dnskey_text(public_key: dict[str, Any]) -> str:
     # Import locally to keep state initialization light and avoid cycles.

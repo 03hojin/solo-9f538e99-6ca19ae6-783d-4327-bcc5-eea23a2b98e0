@@ -6,6 +6,8 @@ from typing import Any
 
 import dns.flags
 import dns.message
+import dns.name
+import dns.rcode
 import dns.rdatatype
 
 from shared.config import (
@@ -16,12 +18,20 @@ from shared.config import (
     PHASE_ORIGINAL,
     ZONE,
 )
+from shared.hosts import is_in_zone, parse_host_name
 from shared.zone_builder import build_phase_bundle
 
 
 class AuthoritativeUdpServer:
-    def __init__(self, state: Any, host: str = "0.0.0.0", port: int = 5353) -> None:
+    def __init__(
+        self,
+        state: Any,
+        host: str = "0.0.0.0",
+        port: int = 5353,
+        host_state: Any = None,
+    ) -> None:
         self.state = state
+        self.host_state = host_state
         self.host = host
         self.requested_port = port
         self.sock: socket.socket | None = None
@@ -103,6 +113,50 @@ class AuthoritativeUdpServer:
         cap = int(plan.get("udp_cap", DEFAULT_UDP_CAP))
         return bundle, s, cap, sign_time
 
+    def _handle_host_plane(
+        self, query: dns.message.Message, qname: dns.name.Name, qtype: int
+    ) -> dns.message.Message | None:
+        """Answer pc#### host-plane queries with signed A / NSEC responses.
+
+        Returns None when the query is not part of the host plane so the
+        rollover-demo handler can take over.
+        """
+        if self.host_state is None:
+            return None
+        if not is_in_zone(qname):
+            return None
+        view = self.host_state.current_view()
+        response = dns.message.make_response(query)
+        response.flags |= dns.flags.AA
+        response.opt = None
+
+        host_index = parse_host_name(qname)
+        if host_index is not None and view.is_enabled_name(qname):
+            # Enabled pc#### name. A queries get the signed sample A; other
+            # qtypes get a signed NODATA backed by the host's NSEC record.
+            if qtype == dns.rdatatype.A:
+                response.answer.append(view.a_rrset(qname))
+                response.answer.append(view.a_rrsig(qname))
+                return response
+            response.set_rcode(dns.rcode.NOERROR)
+            response.authority.append(view.soa_rrset)
+            response.authority.append(view.soa_rrsig)
+            response.authority.append(view.nsec_rrset(qname))
+            response.authority.append(view.nsec_rrsig(qname))
+            return response
+
+        # In-zone but non-existent name: NXDOMAIN with signed SOA and at most
+        # two signed NSEC records proving qname and wildcard absence.
+        response.set_rcode(dns.rcode.NXDOMAIN)
+        proof = view.nsec_proof(qname)
+        if proof:
+            response.authority.append(view.soa_rrset)
+            response.authority.append(view.soa_rrsig)
+            for nsec_rrset, nsec_sig in proof:
+                response.authority.append(nsec_rrset)
+                response.authority.append(nsec_sig)
+        return response
+
     def handle_datagram(self, data: bytes) -> bytes | None:
         query = dns.message.from_wire(data)
         if not query.question:
@@ -110,6 +164,15 @@ class AuthoritativeUdpServer:
         question = query.question[0]
         qname = question.name
         qtype = int(question.rdtype)
+
+        # Host-plane (pc#### publish/NSEC) queries take precedence for in-zone
+        # single-label names. The apex and the rollover demo's fixed www owner
+        # stay on the rollover handler.
+        host_response = None
+        if qname != ZONE and qname != OWNER and qname.is_subdomain(ZONE) and len(qname.relativize(ZONE).labels) == 1:
+            host_response = self._handle_host_plane(query, qname, qtype)
+        if host_response is not None:
+            return host_response.to_wire()
 
         bundle, state_snapshot, cap, _ = self.current_bundle()
         response = dns.message.make_response(query)

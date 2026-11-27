@@ -126,6 +126,57 @@
   </section>
 
   <section class="card span12">
+    <h2>pc0000–pc4095 主机名发布与 NSEC 否定应答</h2>
+    <div class="kv" style="margin-bottom:10px">
+      <div>当前已启用</div><div id="host-count" class="mono">-</div>
+      <div>视图版本</div><div id="host-version" class="mono">-</div>
+      <div>NSEC 记录数</div><div id="host-nsec" class="mono">-</div>
+      <div>签名有效期</div><div id="host-sig" class="mono">-</div>
+      <div>全量任务</div><div id="host-bulk" class="mono">-</div>
+      <div>单名触碰预算</div><div id="host-budget" class="mono">≤ 64</div>
+    </div>
+    <div class="row3">
+      <div><label>全量起始序号</label><input id="host-start" type="number" min="0" max="4095" value="0"></div>
+      <div><label>全量结束序号</label><input id="host-end" type="number" min="0" max="4095" value="4095"></div>
+      <div><label>单名序号 / 启停</label>
+        <div style="display:flex;gap:6px">
+          <input id="host-index" type="number" min="0" max="4095" value="100" style="flex:1">
+        </div>
+      </div>
+    </div>
+    <div class="actions">
+      <button id="btn-host-publish-range" class="primary">发布区间内启用名（共用样例 A）</button>
+      <button id="btn-host-enable" class="ok">单独启用一个名字</button>
+      <button id="btn-host-disable" class="warn">单独停用一个名字</button>
+      <button id="btn-host-retry">重试失败的全量发布</button>
+      <button id="btn-host-fault" class="danger">模拟落盘失败（持久）</button>
+      <button id="btn-host-fault-once" class="warn">模拟落盘失败（一次）</button>
+      <button id="btn-host-fault-clear">清除落盘故障</button>
+      <button id="btn-host-reset" class="ghost danger">清空主机名单</button>
+    </div>
+    <div id="host-verdict"></div>
+    <div id="host-toggle-stats" class="small muted"></div>
+    <p class="small muted">全量发布在权威端后台构建并签名，期间 UDP 继续按旧版应答；单名启停只重建受影响的 A 与相邻 NSEC，未改记录不重签，页面显示本次实际读/复制/解析/写的条目与记录集累计数（硬上限 64）。落盘失败时不落盘、不切换视图，清除故障后可重试。</p>
+  </section>
+
+  <section class="card span7">
+    <h2>pc 主机名试查（真实 UDP + 固定信任锚验签）</h2>
+    <div style="display:flex;gap:8px;align-items:center">
+      <input id="host-qname" value="pc0100.roll.test." style="flex:1">
+      <button id="btn-host-probe" class="primary">试查</button>
+      <button id="btn-host-probe-force" class="secondary">强制回源试查</button>
+    </div>
+    <div id="host-probe-verdict"></div>
+    <div id="host-probe-detail" class="small"></div>
+    <div id="host-probe-checks"></div>
+  </section>
+
+  <section class="card span5">
+    <h2>主机面试查说明</h2>
+    <p class="small muted">启用名返回签名 A；缺名返回 NXDOMAIN，用签名 SOA 和最多两条签名 NSEC 同时证明查询名与通配名 <span class="mono">*.roll.test.</span> 都不存在。试查端用现有 KSK 信任锚实跑 Ed25519 与 dnspython 双重验签并核对 NSEC 覆盖范围。同一已验证 NSEC 空档的其他名字可直接用缓存证明回答；否定 TTL、NSEC 记录 TTL 或 RRSIG 期限任一到期即回源。页面显示应答来源（UDP / 正缓存 / 跨名否定缓存）与验签结果。</p>
+  </section>
+
+  <section class="card span12">
     <h2>各步发布时间与完整应答大小</h2>
     <table>
       <thead><tr><th>阶段</th><th>安全最早时刻</th><th>权威端首次生效时刻</th><th>DNSKEY 应答</th><th>A+RRSIG 应答</th><th>状态/说明</th></tr></thead>
@@ -339,7 +390,88 @@ async function loadAnchor(){
     $("anchor").textContent = "固定 KSK 锚点不可用；请检查管理端日志。";
   }
 }
-refresh(); loadAnchor(); setInterval(refresh, 3000);
+
+// ---- pc#### host plane ----------------------------------------------------
+async function hostApi(url, body){
+  const opt = body === undefined ? {} : {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify(body)};
+  const r = await fetch(url, opt);
+  let data; try { data = await r.json(); } catch { data = {ok:false, error:"非 JSON 应答"}; }
+  return data;
+}
+function hostVerdict(ok, good, bad){
+  const el=$("host-verdict");
+  if (ok===true) el.innerHTML=`<div class="verdict good">✓ ${esc(good)}</div>`;
+  else if (ok===false) el.innerHTML=`<div class="verdict bad">✗ ${esc(bad||good)}</div>`;
+  else el.innerHTML="";
+}
+function fmtToggleStats(d){
+  if (!d || !d.stats) return "";
+  const s=d.stats;
+  return `本次 <b>${esc(d.name||("pc"+String(d.index).padStart(4,"0")))}</b> ${d.enabled?"启用":"停用"} 已落盘（版本 ${d.version}）：`+
+    `主机条目 读${s.host_entries_read}/写${s.host_entries_written}，记录集 读${s.rrsets_read}/复制${s.rrsets_copied}/解析${s.rrsets_parsed}/写${s.rrsets_written}，`+
+    `新签名 ${s.signatures_made} 个，<b>累计 ${s.total} 份</b> / 预算 ${d.budget}（${d.within_budget?"未超限":"超限"}）`;
+}
+async function refreshHosts(){
+  try {
+    const d = await hostApi("/api/hosts/state");
+    if (!d || d.error) return;
+    $("host-count").textContent = `${d.view.enabled_count} / 4096`;
+    $("host-version").textContent = d.view.version;
+    $("host-nsec").textContent = d.view.nsec_records;
+    $("host-sig").textContent = `${d.view.inception} → ${d.view.expiration}`;
+    const b=d.bulk;
+    $("host-bulk").textContent = b ? `${b.status}（${b.requested_count} 名）${b.error?("："+b.error):""}` : "无";
+    $("host-budget").textContent = `≤ ${d.toggle_budget}`;
+    if (d.fault && d.fault!=="none") $("host-bulk").textContent += ` · 故障=${d.fault}`;
+    if (d.last_toggle) $("host-toggle-stats").innerHTML = fmtToggleStats({...d.last_toggle, name:"pc"+String(d.last_toggle.index).padStart(4,"0")});
+  } catch {}
+}
+$("btn-host-publish-range").onclick = async () => {
+  const d = await hostApi("/api/hosts/publish", {start:Number($("host-start").value), end:Number($("host-end").value)});
+  if (d.ok){ hostVerdict(true, `已受理全量发布 ${d.bulk.requested_count} 个名字，后台签名中，期间 UDP 按旧版应答。`); }
+  else hostVerdict(false, d.error||"全量发布受理失败");
+  setTimeout(refreshHosts, 1500);
+};
+async function hostToggle(enable){
+  const index=Number($("host-index").value);
+  const d = await hostApi("/api/hosts/toggle", {index, enable});
+  if (d.ok){ hostVerdict(true, "单名启停已落盘。"); $("host-toggle-stats").innerHTML=fmtToggleStats(d); }
+  else {
+    hostVerdict(false, d.error||"启停失败");
+    if (d.stats) $("host-toggle-stats").innerHTML=`落盘未成功，视图保持旧版；累计触碰 ${d.stats.total} 份。清除故障后可重试。`;
+  }
+  refreshHosts();
+}
+$("btn-host-enable").onclick=()=>hostToggle(true);
+$("btn-host-disable").onclick=()=>hostToggle(false);
+$("btn-host-retry").onclick=async()=>{ const d=await hostApi("/api/hosts/bulk/retry",{}); hostVerdict(d.ok, "已重新发起全量发布。", d.error||"无可重试任务"); setTimeout(refreshHosts,1500); };
+$("btn-host-fault").onclick=async()=>{ await hostApi("/api/hosts/fault",{mode:"disk_fail"}); hostVerdict(false,"已注入持久落盘故障：后续写入将失败并保持旧版应答。"); refreshHosts(); };
+$("btn-host-fault-once").onclick=async()=>{ await hostApi("/api/hosts/fault",{mode:"disk_fail_once"}); hostVerdict(false,"已注入一次性落盘故障。"); refreshHosts(); };
+$("btn-host-fault-clear").onclick=async()=>{ await hostApi("/api/hosts/fault",{mode:"none"}); hostVerdict(true,"落盘故障已清除，可重试。"); refreshHosts(); };
+$("btn-host-reset").onclick=async()=>{ if(!confirm("清空全部 pc 主机名与签名视图？"))return; await hostApi("/api/hosts/reset",{}); hostVerdict(true,"主机名单已清空。"); refreshHosts(); };
+function renderHostProbe(r){
+  const v=$("host-probe-verdict"), det=$("host-probe-detail"), checks=$("host-probe-checks");
+  if (!r || r.error){ v.innerHTML=`<div class="verdict bad">✗ ${esc(r?.error||"试查失败")}</div>`; det.innerHTML=""; checks.innerHTML=""; return; }
+  v.innerHTML=`<div class="verdict ${r.ok?"good":"bad"}">${r.ok?"✓":"✗"} ${esc(r.qname)} · ${esc(r.rcode)} · 来源 <b>${esc(r.source)}</b> · 验签 ${r.ok?"通过":"失败"}</div>`;
+  const rows=[
+    ["演练时刻", r.drill_now],["应答来源", r.source],["剩余有效(s)", r.remaining??"—"],
+    ["地址", (r.addresses||[]).join(", ")||"—"],["NSEC 条数", r.nsec_count??"—"],
+    ["覆盖", r.coverage_detail?`${r.coverage_detail.covering||""} → ${r.coverage_detail.next||""}`:"—"],
+    ["跨名缓存自", r.cached_for||"—"],["报文字节", r.wire_size??"—"]
+  ];
+  det.innerHTML="<table><tbody>"+rows.map(([k,val])=>`<tr><th>${esc(k)}</th><td class="mono">${esc(val)}</td></tr>`).join("")+"</tbody></table>";
+  checks.innerHTML=(r.checks||[]).map(c=>`<div class="${c.ok?"check-ok":"check-bad"}">${c.ok?"✓":"✗"} <b>${esc(c.name)}</b> — ${esc(c.detail)}</div>`).join("");
+}
+async function hostProbe(force){
+  $("host-probe-verdict").innerHTML='<div class="verdict wait">UDP 试查 / 信任锚验签 / NSEC 覆盖核对中…</div>';
+  const r=await hostApi("/api/hosts/probe",{qname:$("host-qname").value.trim(), force:!!force});
+  renderHostProbe(r);
+}
+$("btn-host-probe").onclick=()=>hostProbe(false);
+$("btn-host-probe-force").onclick=()=>hostProbe(true);
+
+refresh(); loadAnchor(); setInterval(()=>{refresh();refreshHosts();}, 3000);
+refreshHosts();
 // Populate measured sizes for the default form values without changing the zone.
 $("btn-check").click();
 </script>

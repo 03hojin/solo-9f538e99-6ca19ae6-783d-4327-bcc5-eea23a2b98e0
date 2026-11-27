@@ -256,6 +256,74 @@ class Orchestrator:
         response = self.session.post(f"{self.client_url}/api/probe", json=payload, timeout=5.0)
         return response.json()
 
+    # --- pc#### host-plane publishing (proxied to the authority) ---------
+
+    def host_state(self) -> dict[str, Any]:
+        response = self.session.get(f"{self.auth_url}/hosts/state", timeout=4.0)
+        response.raise_for_status()
+        return response.json()
+
+    def host_bulk_status(self) -> dict[str, Any]:
+        response = self.session.get(f"{self.auth_url}/hosts/bulk", timeout=4.0)
+        response.raise_for_status()
+        return response.json()
+
+    def host_publish(self, payload: dict[str, Any]) -> dict[str, Any]:
+        response = self.session.post(f"{self.auth_url}/hosts/publish", json=payload, timeout=6.0)
+        data = response.json()
+        data["_status"] = response.status_code
+        if response.status_code < 400:
+            self.state.event(
+                "host_bulk_submitted",
+                f"已受理全量发布 {data.get('bulk', {}).get('requested_count')} 个主机名",
+            )
+        return data
+
+    def host_toggle(self, index: int, enable: bool) -> dict[str, Any]:
+        response = self.session.post(
+            f"{self.auth_url}/hosts/toggle",
+            json={"index": int(index), "enable": bool(enable)},
+            timeout=6.0,
+        )
+        data = response.json()
+        data["_status"] = response.status_code
+        if data.get("ok"):
+            stats = data.get("stats") or {}
+            self.state.event(
+                "host_toggle",
+                f"pc{int(index):04d} {'启用' if enable else '停用'}已落盘，累计触碰 {data.get('stats', {}).get('total')} 份",
+                index=int(index),
+                enable=bool(enable),
+                stats=stats,
+            )
+        elif data.get("disk_failed"):
+            self.state.event("host_toggle_disk_failed", data.get("error", "模拟落盘失败"), index=int(index))
+        return data
+
+    def host_retry_bulk(self) -> dict[str, Any]:
+        response = self.session.post(f"{self.auth_url}/hosts/bulk/retry", json={}, timeout=6.0)
+        data = response.json()
+        data["_status"] = response.status_code
+        return data
+
+    def host_set_fault(self, mode: str) -> dict[str, Any]:
+        response = self.session.post(f"{self.auth_url}/hosts/fault", json={"mode": mode}, timeout=4.0)
+        response.raise_for_status()
+        self.state.event("host_fault", f"主机面故障模式={mode}")
+        return response.json()
+
+    def host_reset(self) -> dict[str, Any]:
+        response = self.session.post(f"{self.auth_url}/hosts/reset", json={}, timeout=4.0)
+        response.raise_for_status()
+        self.state.event("host_reset", "主机名单与签名视图已重置")
+        return response.json()
+
+    def host_probe(self, payload: dict[str, Any]) -> dict[str, Any]:
+        if not self.client_url:
+            return {"ok": False, "error": "未配置 CLIENT_HTTP_URL"}
+        response = self.session.post(f"{self.client_url}/api/host/probe", json=payload, timeout=6.0)
+        return response.json()
+
     def view(self) -> dict[str, Any]:
         data = self.state.snapshot()
         return data
